@@ -8,16 +8,8 @@ This is the Tailscale
 [Gateway API custom-domain guide](https://tailscale.com/docs/solutions/kubernetes-operator-byod-gateway-api)
 rebuilt on **Istio** instead of Envoy Gateway, and on **Route 53 private DNS** instead of Pi-hole.
 
-> ### Two things the upstream guide gets you wrong here
 >
-> **1. "BYOD" in that doc means *bring your own **domain***, not *bring your own **device***.**
-> It is entirely about serving custom hostnames instead of `*.ts.net`. There is no
-> device-enrollment content in it at all. You asked for the device story, so this repo
-> delivers both: the custom-domain plumbing *and* the access-control layer that makes it
-> safe to point an unmanaged device at it. The device half lives in
-> [`policy/tailnet-policy.hujson`](policy/tailnet-policy.hujson) and [`CLIENT.md`](CLIENT.md).
->
-> **2. The guide's cert-manager step cannot work for `conal.test`.**
+> **1. The guide's cert-manager step cannot work for `conal.test`.**
 > `.test` is reserved by [RFC 6761](https://www.rfc-editor.org/rfc/rfc6761#section-6.2) as a
 > special-use TLD. No public CA will ever issue for it — Let's Encrypt cannot validate a name
 > it cannot resolve, and the `letsencrypt-prod` ClusterIssuer in the doc will sit in
