@@ -1,0 +1,119 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# The Istio adaptation.
+#
+# Envoy Gateway exposes an `EnvoyProxy` CR where you set loadBalancerClass
+# directly. Istio has no equivalent — istiod generates the gateway Deployment
+# and Service itself, named <gateway>-<gatewayclass>, so here: `conal-istio`.
+#
+# `spec.infrastructure.parametersRef` is the supported hook into those generated
+# resources. It must point at a ConfigMap in the SAME namespace as the Gateway,
+# whose keys name generated resource types (service, deployment,
+# horizontalPodAutoscaler, podDisruptionBudget) and whose values are
+# strategic-merge patches.
+#
+# ⚠️  Only an allow-list of Service fields is patchable:
+#       metadata.labels, metadata.annotations, spec.type, spec.loadBalancerClass,
+#       spec.loadBalancerSourceRanges, spec.externalTrafficPolicy,
+#       spec.internalTrafficPolicy, spec.healthCheckNodePort
+#     A patch touching anything else is dropped SILENTLY — no event, no error.
+#     If `kubectl get svc conal-istio -n istio-ingress -o yaml` comes back with
+#     no loadBalancerClass, that is the bug.
+#
+# For cluster-wide defaults instead of per-Gateway, use a ConfigMap in
+# istio-system labelled `gateway.istio.io/defaults-for-class: istio`. Per-Gateway
+# ConfigMaps win over class-level ones.
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: conal-gw-options
+  namespace: istio-ingress
+data:
+  service: |
+    metadata:
+      annotations:
+        # MagicDNS name of the proxy node: conal-gw.<tailnet>.ts.net
+        tailscale.com/hostname: conal-gw
+        # Distinct tag so the BYOD grant can name this gateway specifically
+        # rather than every proxy the operator manages.
+        #
+        # ⚠️  Tags are read only when the tailnet device is first provisioned.
+        #     Editing this later has no effect until the Service is recreated:
+        #     kubectl delete gateway conal -n istio-ingress && kubectl apply -f .
+        tailscale.com/tags: "tag:k8s-gateway"
+    spec:
+      type: LoadBalancer
+      # The entire integration, in one field. The AWS cloud controller and the
+      # AWS Load Balancer Controller both ignore Services whose loadBalancerClass
+      # they don't own, so no NLB is created and nothing is billed. The Tailscale
+      # operator claims it instead and writes a 100.x address into
+      # status.loadBalancer.ingress.
+      loadBalancerClass: tailscale
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: conal
+  namespace: istio-ingress
+  labels:
+    # Matched by ExternalDNS's --gateway-label-filter. Without it ExternalDNS
+    # would consider every Gateway in the cluster.
+    external-dns: enabled
+  annotations:
+    # cert-manager's gateway-shim watches for this, then creates a Certificate
+    # named after the certificateRefs secret, with dnsNames from the listener
+    # hostname. Requires config.gatewayAPI.enabled=true on cert-manager.
+    cert-manager.io/cluster-issuer: conal-test-ca
+spec:
+  gatewayClassName: istio
+  infrastructure:
+    parametersRef:
+      group: ""
+      kind: ConfigMap
+      name: conal-gw-options
+  listeners:
+    # One wildcard cert covers every demo host, so adding an app later needs no
+    # cert work at all. A private CA can issue wildcards freely — this is one
+    # place the reserved-TLD setup is actually easier than ACME.
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "*.conal.test"
+      allowedRoutes:
+        namespaces:
+          from: All
+      tls:
+        mode: Terminate   # cert-manager skips Passthrough listeners
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: wildcard-conal-test-tls
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: "*.conal.test"
+      allowedRoutes:
+        namespaces:
+          from: All
+---
+# Anything arriving on :80 is bounced to :443. Scoped with sectionName so it
+# attaches only to the HTTP listener — without that it would also attach to
+# HTTPS and redirect-loop.
+#
+# It declares no hostnames, so it inherits the listener's *.conal.test and
+# ExternalDNS creates no records from it.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: tls-redirect
+  namespace: istio-ingress
+spec:
+  parentRefs:
+    - name: conal
+      sectionName: http
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301

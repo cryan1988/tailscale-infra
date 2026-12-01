@@ -1,0 +1,21 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ChangeRecordsInHostedZones",
+      "Effect": "Allow",
+      "Action": [
+        "route53:ChangeResourceRecordSets",
+        "route53:ListResourceRecordSets",
+        "route53:ListTagsForResources"
+      ],
+      "Resource": ["arn:aws:route53:::hostedzone/*"]
+    },
+    {
+      "Sid": "DiscoverHostedZones",
+      "Effect": "Allow",
+      "Action": ["route53:ListHostedZones"],
+      "Resource": ["*"]
+    }
+  ]
+}

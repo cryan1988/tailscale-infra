@@ -1,0 +1,55 @@
+# ExternalDNS → Route 53 private zone for conal.test.
+#
+# Placeholders (__AWS_REGION__, __TXT_OWNER_ID__, __DOMAIN__) are substituted by
+# install.sh. Edit the template, not the rendered copy.
+#
+# Replaces the Pi-hole provider in the upstream guide. The flow is the same
+# shape: read desired hostnames from Gateway API routes, resolve the parent
+# Gateway's assigned address, write records.
+
+provider:
+  name: aws
+
+# Created by `eksctl create iamserviceaccount` with the Route 53 policy attached,
+# so the chart must not try to make its own.
+serviceAccount:
+  create: false
+  name: external-dns
+
+# gateway-httproute reads hostnames from HTTPRoute resources and the address from
+# the parent Gateway's status. That is why nothing in 50-demo-app.yaml mentions
+# an IP: the Tailscale operator writes 100.x into the gateway Service status,
+# Istio copies it to Gateway.status.addresses, ExternalDNS reads it from there.
+sources:
+  - gateway-httproute
+
+domainFilters:
+  - __DOMAIN__
+
+# sync (not upsert-only) so deleting an HTTPRoute also removes its record —
+# otherwise the zone accumulates stale names pointing at a dead tailnet address.
+policy: sync
+
+# TXT ownership records mark which entries ExternalDNS manages, which keeps it
+# from touching records you created by hand in the same zone.
+registry: txt
+txtOwnerId: __TXT_OWNER_ID__
+
+extraArgs:
+  # Without this it also scans public zones. We only want the private one.
+  - --aws-zone-type=private
+  # Matches `external-dns: enabled` on the Gateway in 20-gateway.yaml.
+  - --gateway-label-filter=external-dns==enabled
+  # Route 53 allows 5 req/s per ACCOUNT, shared with every other consumer.
+  # Event-driven updates keep it responsive; the long interval and zone cache
+  # keep the steady-state request rate near zero.
+  - --interval=5m
+  - --events
+  - --aws-zones-cache-duration=1h
+
+env:
+  - name: AWS_DEFAULT_REGION
+    value: __AWS_REGION__
+
+# Raise to debug if records aren't appearing — it logs each computed change.
+logLevel: info

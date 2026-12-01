@@ -1,0 +1,91 @@
+# The workload the client actually sees.
+#
+# `whoami` echoes the request it received, which makes two points concretely in
+# front of an audience:
+#   - the Host header really is hello.conal.test, so host-based routing worked
+#   - X-Forwarded-For is the Istio gateway's Pod IP, NOT the client's 100.x
+#     tailnet address — the Tailscale proxy DNATs, and injects no identity. Do
+#     not build authorization on source IP here. (See README → Trade-offs.)
+#
+# Note what this Service is NOT: no type: LoadBalancer, no annotations, no
+# awareness of Tailscale at all. ClusterIP only. Nothing about the application
+# changes to put it behind BYOD access.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: whoami
+  namespace: demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: whoami
+  template:
+    metadata:
+      labels:
+        app: whoami
+    spec:
+      containers:
+        - name: whoami
+          image: traefik/whoami:v1.10.2
+          # Listen high: binding :80 would need NET_BIND_SERVICE, and there is no
+          # reason to hand a demo pod that capability when the Service can remap.
+          args: ["--port=8080"]
+          ports:
+            - containerPort: 8080
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits:   { memory: 64Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: whoami
+  namespace: demo
+spec:
+  type: ClusterIP
+  selector:
+    app: whoami
+  ports:
+    - { name: http, port: 80, targetPort: 8080 }
+---
+# This is the only file you write to onboard a new app.
+#
+# ExternalDNS reads `hostnames` from here, looks up the parent Gateway's
+# status address, and writes hello.conal.test A 100.x.y.z into the Route 53
+# private zone. The wildcard cert on the Gateway already covers the name, so
+# there is no certificate step either.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: whoami
+  namespace: demo
+spec:
+  parentRefs:
+    # Cross-namespace reference: the Gateway lives in istio-ingress and permits
+    # it via allowedRoutes.namespaces.from: All. Tighten to a label Selector
+    # before anyone treats this as production.
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: conal
+      namespace: istio-ingress
+      sectionName: https
+  hostnames:
+    - "hello.conal.test"
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: whoami
+          port: 80

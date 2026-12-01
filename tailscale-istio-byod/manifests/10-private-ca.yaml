@@ -1,0 +1,50 @@
+# A private CA for *.conal.test.
+#
+# `.test` is an RFC 6761 special-use TLD. No public CA can issue for it, so the
+# upstream guide's `letsencrypt-prod` ClusterIssuer would sit in Pending forever:
+# ACME needs to resolve the name from the public internet, and `.test` is defined
+# never to resolve there. We generate our own root instead.
+#
+# The chain is three resources:
+#   selfsigned-bootstrap  →  signs the root CA cert (and nothing else)
+#   conal-test-ca (Cert)  →  the root CA keypair, 10-year lifetime
+#   conal-test-ca (Issuer)→  signs leaf certs for the Gateway
+#
+# The CA private key is generated inside the cluster and never leaves it. Only
+# the public cert goes to client devices (see CLIENT.md).
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: selfsigned-bootstrap
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: conal-test-ca
+  # MUST be the cert-manager namespace: a `ca` ClusterIssuer reads its signing
+  # Secret from the cluster resource namespace, which defaults to cert-manager.
+  # Put this anywhere else and the issuer reports `Secret not found`.
+  namespace: cert-manager
+spec:
+  isCA: true
+  commonName: conal.test Demo Root CA
+  secretName: conal-test-ca
+  duration: 87600h    # 10 years
+  renewBefore: 720h   # 30 days
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: selfsigned-bootstrap
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: conal-test-ca
+spec:
+  ca:
+    secretName: conal-test-ca

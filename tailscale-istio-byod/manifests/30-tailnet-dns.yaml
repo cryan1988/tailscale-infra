@@ -1,0 +1,125 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Making a Route 53 PRIVATE hosted zone resolvable from off-VPC devices.
+#
+# The problem: conal.test is a private zone. It answers only to queries that
+# arrive at the VPC resolver (VPC base + 2) from inside the VPC. A contractor's
+# laptop is not in the VPC, so it cannot query it — and Tailscale split DNS
+# needs a nameserver IP that tailnet devices can actually reach.
+#
+# The usual AWS answer is a Route 53 Resolver inbound endpoint plus a subnet
+# router. That works, and it's the right production shape, but it's two ENIs at
+# ~$0.125/hr each (~$180/mo) and more infrastructure to stand up for a demo.
+#
+# This is the cheap equivalent: a CoreDNS forwarder that lives in the cluster
+# (so its queries originate inside the VPC) and is itself published onto the
+# tailnet via loadBalancerClass: tailscale. Route 53 stays the authority — we
+# only move the query's origin, we don't duplicate records. Zero extra cost,
+# no subnet router, no route approval.
+#
+# Replaces the Pi-hole in the upstream guide, which was both the authority and
+# the resolver. You already have the authority.
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: conal-dns
+  namespace: tailscale
+data:
+  Corefile: |
+    # Only conal.test is served. Everything else is REFUSED below, so publishing
+    # this on the tailnet does not hand anyone an open recursive resolver.
+    conal.test:53 {
+        errors
+        log
+        cache 30
+        # /etc/resolv.conf points at kube-dns, which forwards anything outside
+        # cluster.local to the VPC resolver, which answers from the Route 53
+        # private zone. Using resolv.conf means this manifest needs no knowledge
+        # of your VPC CIDR.
+        #
+        # To cut out the kube-dns hop, replace with the VPC resolver explicitly
+        # (VPC CIDR base + 2, e.g. 10.0.0.2 for a 10.0.0.0/16 VPC):
+        #     forward . 10.0.0.2
+        # Note 169.254.169.253 does NOT work from a VPC-CNI Pod netns.
+        forward . /etc/resolv.conf
+        reload 10s
+    }
+
+    .:53 {
+        errors
+        health :8080
+        ready :8181
+        template ANY ANY {
+            rcode REFUSED
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: conal-dns
+  namespace: tailscale
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: conal-dns
+  template:
+    metadata:
+      labels:
+        app: conal-dns
+    spec:
+      containers:
+        - name: coredns
+          image: coredns/coredns:1.12.0
+          args: ["-conf", "/etc/coredns/Corefile"]
+          ports:
+            - { name: dns-udp, containerPort: 53, protocol: UDP }
+            - { name: dns-tcp, containerPort: 53, protocol: TCP }
+            - { name: health,  containerPort: 8080 }
+            - { name: ready,   containerPort: 8181 }
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              # Required to bind :53 as a non-root user.
+              add: ["NET_BIND_SERVICE"]
+          livenessProbe:
+            httpGet: { path: /health, port: 8080 }
+            initialDelaySeconds: 10
+          readinessProbe:
+            httpGet: { path: /ready, port: 8181 }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits:   { memory: 128Mi }
+          volumeMounts:
+            - name: config
+              mountPath: /etc/coredns
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: conal-dns
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: conal-dns
+  namespace: tailscale
+  annotations:
+    tailscale.com/hostname: conal-dns
+    tailscale.com/tags: "tag:k8s-dns"
+spec:
+  type: LoadBalancer
+  loadBalancerClass: tailscale
+  selector:
+    app: conal-dns
+  # A mixed TCP+UDP LoadBalancer Service — GA since Kubernetes 1.26, fine on EKS.
+  # TCP/53 matters more than it looks: responses over ~512 bytes, and some
+  # resolvers, fall back to TCP.
+  ports:
+    - { name: dns-udp, port: 53, targetPort: 53, protocol: UDP }
+    - { name: dns-tcp, port: 53, targetPort: 53, protocol: TCP }

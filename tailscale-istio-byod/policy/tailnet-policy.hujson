@@ -1,0 +1,129 @@
+// Tailnet policy for the conal.test BYOD demo.
+//
+// This file is the BYOD security model. The Kubernetes manifests decide *what*
+// is reachable; this decides *who* may reach it. Merge these sections into your
+// existing policy at https://login.tailscale.com/admin/acls
+//
+// ⚠️  READ THIS FIRST ⚠️
+// A new tailnet ships with a default rule that allows everything:
+//
+//     "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]
+//
+// If that rule is still present, every restriction below is decorative. An
+// unmanaged contractor laptop would reach your nodes, your API server, and every
+// other device on the tailnet. DELETE IT before demoing BYOD to a client, or you
+// are demonstrating the opposite of what you think you are.
+{
+  // ───────────────────────────────────────────────────────────────────────────
+  // Tags
+  //
+  // tag:k8s-operator  the operator Pod itself. Owned by admins.
+  // tag:k8s-gateway   the Istio gateway's tailnet proxy. The only thing BYOD
+  //                   devices may talk to over HTTP(S).
+  // tag:k8s-dns       the CoreDNS forwarder that resolves conal.test.
+  // tag:k8s           the operator's default tag for anything else it creates.
+  //
+  // Every tag the operator applies must be owned by tag:k8s-operator — that
+  // ownership chain is what authorizes the operator's auth keys to attach them.
+  // Giving the gateway and the DNS forwarder distinct tags (rather than letting
+  // both land on tag:k8s) is the whole reason we can write a least-privilege
+  // grant below instead of "contractors can reach all cluster proxies".
+  // ───────────────────────────────────────────────────────────────────────────
+  "tagOwners": {
+    "tag:k8s-operator": ["autogroup:admin"],
+    "tag:k8s":          ["tag:k8s-operator"],
+    "tag:k8s-gateway":  ["tag:k8s-operator"],
+    "tag:k8s-dns":      ["tag:k8s-operator"],
+  },
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Who is the BYOD user
+  //
+  // Note these are *users*, not tags. A contractor's personal laptop is signed
+  // in as a human identity, so it is a tailnet member — not a tagged device.
+  // That is the correct model for BYOD: access follows the person, and revoking
+  // the person revokes every device they ever enrolled, in one action.
+  // ───────────────────────────────────────────────────────────────────────────
+  "groups": {
+    "group:contractors": [
+      "contractor@example.com", // ← replace with the real identity
+    ],
+  },
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Access
+  //
+  // The entire BYOD blast radius is these two grants. A contractor's laptop can
+  // resolve conal.test and speak HTTP(S) to one gateway. It cannot reach the
+  // Kubernetes API, the nodes, the VPC, or any other tailnet device — and it
+  // cannot reach any *other* port on the gateway proxy either.
+  // ───────────────────────────────────────────────────────────────────────────
+  "grants": [
+    {
+      // BYOD → the Istio gateway. HTTP for the 301 redirect, HTTPS for the app.
+      "src": ["group:contractors"],
+      "dst": ["tag:k8s-gateway"],
+      "ip":  ["tcp:80", "tcp:443"],
+    },
+    {
+      // BYOD → the conal.test resolver. Nothing else needs to talk to it.
+      "src": ["group:contractors"],
+      "dst": ["tag:k8s-dns"],
+      "ip":  ["tcp:53", "udp:53"],
+    },
+
+    // Your own staff, for comparison — full access to cluster proxies.
+    // Delete or scope this down to taste.
+    {
+      "src": ["autogroup:admin"],
+      "dst": ["tag:k8s", "tag:k8s-gateway", "tag:k8s-dns", "tag:k8s-operator"],
+      "ip":  ["*"],
+    },
+  ],
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Device posture (Personal plan and above)
+  //
+  // Uncomment to require that BYOD devices run a current, non-tampered client
+  // before the grants above apply. This is the piece that makes "unmanaged
+  // device" defensible to a security reviewer: you are not trusting the device,
+  // you are continuously checking it.
+  //
+  // "postures": {
+  //   "posture:byodBaseline": [
+  //     "node:tsVersion >= 1.80",
+  //     "node:tsAutoUpdate",
+  //   ],
+  // },
+  //
+  // ...then add  "srcPosture": ["posture:byodBaseline"]  to each grant above.
+  // ───────────────────────────────────────────────────────────────────────────
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Operator extras
+  //
+  // Only needed if you enable the Kubernetes API server proxy
+  // (--set-string apiServerProxyConfig.mode="true"). Not used by this demo —
+  // and deliberately NOT granted to contractors.
+  //
+  // {"src": ["autogroup:admin"], "dst": ["tag:k8s-operator"], "ip": ["tcp:443"]},
+  //
+  // Only needed if you move to ProxyGroup-backed HA ingress, which advertises
+  // Tailscale Services that must be auto-approved:
+  //
+  // "autoApprovers": {
+  //   "services": {"tag:k8s-gateway": ["tag:k8s-gateway"]},
+  // },
+  // ───────────────────────────────────────────────────────────────────────────
+
+  // Ship nothing here — no Tailscale SSH for BYOD devices.
+  "ssh": [],
+
+  "tests": [
+    {
+      "src": "group:contractors",
+      "accept": ["tag:k8s-gateway:443", "tag:k8s-dns:53"],
+      "deny":   ["tag:k8s-gateway:22", "tag:k8s-operator:443", "tag:k8s:443"],
+    },
+  ],
+}

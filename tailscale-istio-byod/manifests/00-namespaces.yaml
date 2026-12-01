@@ -1,0 +1,11 @@
+# The `tailscale` and `cert-manager` namespaces are created by their Helm charts
+# in install.sh. These two are ours.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: istio-ingress
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
