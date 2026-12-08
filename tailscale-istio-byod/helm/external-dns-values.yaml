@@ -29,6 +29,7 @@ domainFilters:
 # sync (not upsert-only) so deleting an HTTPRoute also removes its record —
 # otherwise the zone accumulates stale names pointing at a dead tailnet address.
 policy: sync
+interval: 5m
 
 # TXT ownership records mark which entries ExternalDNS manages, which keeps it
 # from touching records you created by hand in the same zone.
