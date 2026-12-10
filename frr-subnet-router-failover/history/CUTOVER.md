@@ -1,5 +1,10 @@
 # Cutover: `ts-bgp-inject` → `tailscale-frr-primary`
 
+> **Dated record, not instructions.** This is a log of what happened on a
+> specific day. Where it disagrees with [AGENT-GUIDE.md](../AGENT-GUIDE.md),
+> the guide is current. Node names here predate the alpha/beta convention; the
+> two subnet routers are 172.16.0.28 (alpha) and 172.16.0.23 (beta).
+
 Replacing the two-state PoC injector with the three-state shipping agent on the
 AWS lab built in [LAB-VALIDATION.md](LAB-VALIDATION.md).
 
@@ -340,8 +345,7 @@ Read off the three timestamps as before — but the one that matters now is
 **whether there is ever a line with no route at all.** Under the old design
 there was a ~16s window; the whole point of the passive path is that the
 prefix stays in A's table throughout and failover is a best-path
-recomputation. If the gap is gone, that is the result to put in front of
-Vodafone.
+recomputation. If the gap is gone, that is the headline result.
 
 Then the abrupt case, still unmeasured:
 

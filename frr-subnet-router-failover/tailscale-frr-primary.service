@@ -1,17 +1,30 @@
 [Unit]
 Description=Sync FRR BGP advertisements with Tailscale subnet router election
-Documentation=file:///etc/frr/README-tailscale-bgp.md
-After=tailscaled.service frr.service
-Wants=tailscaled.service frr.service
+Documentation=file:/usr/local/share/doc/tailscale-frr-primary/AGENT-GUIDE.md
+
+# The lab runs FRR as a container, so the dependency is on the container
+# runtime -- there is no frr.service to order against. If you run FRR
+# natively, replace docker.service with frr.service in both lines below.
+After=tailscaled.service docker.service
+Wants=tailscaled.service docker.service
+
+# The agent exits non-zero only when required settings are missing, which is a
+# permanent condition. Without a start limit, Restart=always would spin on that
+# error every RestartSec forever.
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/default/tailscale-frr-primary
+
+# No leading '-': if the configuration file is absent, fail with a clear
+# systemd error rather than starting an agent with nothing set. The agent
+# refuses to start in that case anyway, but failing here says why.
+EnvironmentFile=/etc/default/tailscale-frr-primary
+
 ExecStart=/usr/local/sbin/tailscale-frr-primary
 Restart=always
 RestartSec=2
-# vtysh needs the frrvty group; tailscale set needs root (or an operator set
-# via `tailscale set --operator=`). Running as root is the simple path.
 User=root
 
 [Install]

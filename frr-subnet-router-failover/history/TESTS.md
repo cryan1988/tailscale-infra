@@ -1,5 +1,10 @@
 # TESTS.md -- lab test plan for the three unmeasured numbers
 
+> **Dated record, not instructions.** This is a log of what happened on a
+> specific day. Where it disagrees with [AGENT-GUIDE.md](../AGENT-GUIDE.md),
+> the guide is current. Node names here predate the alpha/beta convention; the
+> two subnet routers are 172.16.0.28 (alpha) and 172.16.0.23 (beta).
+
 Written 9 Dec 2026, against the live us-west-2 lab after confirming it healthy
 (see "Verified state" below). Every test here is runnable **without a lab-tailnet
 client** -- all observation happens on A (the core) or locally on the routers.
@@ -21,10 +26,10 @@ fast-path sampling below uses `ip route` rather than vtysh.
 | GRE (own side) | `gre1` `169.254.100.1` -> `.28`<br>`gre2` `169.254.100.5` -> `.23` | `gre1` `169.254.100.2` | `gre1` `169.254.100.6` |
 | `CORE_PEER` | n/a | `169.254.100.1` | `169.254.100.5` |
 | Tailnet IP | none | `100.68.42.111` | `100.66.105.20` |
-| Static label | n/a | `...-us-west-2-primary` | `...-us-west-2-failover` |
+| Node name | n/a | `subnet-router-alpha` | `subnet-router-beta` |
 
-Labels are static and roles are elected, so they routinely disagree -- never
-infer the role from the hostname.
+Names are deliberately neutral because roles are elected and move between the
+two nodes -- never infer the role from the hostname, read the tag.
 
 Agent config, identical on both routers:
 
@@ -33,7 +38,7 @@ LOCAL_ROUTES="172.31.16.0/20"     # must equal a .Self.PrimaryRoutes entry CHARA
 ADVERTISE="100.64.0.0/10"
 TS_IF="tailscale0"
 VTYSH="docker exec frr vtysh"
-INTERVAL=2  PEER_DOWN_POLLS=3  PEER_UP_POLLS=5  REVERSE_HEALTH=1
+INTERVAL=2  PEER_DOWN_POLLS=3  PEER_UP_POLLS=5  REVERSE_HEALTH=0
 ```
 
 Communities in the lab are `65000:100` (primary) / `65000:200` (passive) -- the
@@ -158,8 +163,14 @@ Expect **zero blank samples** in the A2 log -- the passive path is already in A'
 table, so this should be a best-path recomputation, not a route install. Any
 blank window is the number we have been missing and the one that matters
 commercially. Also record how long A keeps pointing at the old primary after the
-role actually changed. Detection here is `INTERVAL x PEER_DOWN_POLLS` ~ 6 s plus
-Tailscale re-election; BFD is irrelevant to this case.
+role actually changed.
+
+Agent-side detection here is **one `INTERVAL`, ~2 s** -- the role is applied on
+the first poll where `ts_role()` and `frr_role()` disagree, with no debounce.
+(`PEER_DOWN_POLLS` gates only the reverse-health withdrawal, which is disabled;
+an earlier version of this file wrongly gave the figure as
+`INTERVAL x PEER_DOWN_POLLS` ~ 6 s.) The 15 s that tailnet->DC traffic waits is
+Tailscale's re-election, which is separate. BFD is irrelevant to this case.
 
 ### 2b -- abrupt daemon loss (open item: abrupt-failure number)
 
@@ -203,7 +214,7 @@ systemctl start bfdd    # or restart the container with bfdd enabled in daemons
 docker exec frr vtysh -c 'show bfd peers brief'
 ```
 
-Re-run 2d. The 9 s vs ~900 ms pair is the BFD argument for Vodafone. Confirm the
+Re-run 2d. The 9 s vs ~900 ms pair is the argument for enabling BFD. Confirm the
 configured intervals first: `docker exec frr vtysh -c 'show running-config' | grep -A6 '^bfd'`.
 
 ---
@@ -260,7 +271,21 @@ working session.
 
 ---
 
-## Repo vs deployed divergences (fix before client hand-over)
+## Repo vs deployed divergences
+
+> **All five were resolved on 10 Dec 2026.** Kept here as a record of what was
+> wrong on 9 Dec. Item 2 refers to `frr.conf.ts-rtr-a1` and item 3 to the
+> `64512:*` communities; both belonged to a single generic router config that
+> has since been replaced by `frr.conf.alpha`, `frr.conf.beta` and
+> `frr.conf.core`, taken from the running configuration and using the lab's
+> real `65000:*` communities and per-router ASNs.
+>
+> Resolution summary: (1) the two agent copies were diffed and are functionally
+> identical — only the `apply_frr()` comment block differed, and the repo copy
+> has the correct comments, so it is the one to ship; (2) and (3) fixed by the
+> config split above; (4) the `.env` now carries the lab's real values
+> including `VTYSH="docker exec frr vtysh"`; (5) the unit now uses
+> `After=docker.service`.
 
 1. **The deployed agent is not the repo agent.** Deployed
    `/usr/local/sbin/tailscale-frr-primary` is md5 `1a0ad2f5fd9d84c1ddf007ef166d5a5d`

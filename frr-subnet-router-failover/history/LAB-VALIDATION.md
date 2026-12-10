@@ -1,6 +1,11 @@
 # Lab validation — 7 December 2026
 
-Record of the AWS lab that proved the mechanism in [README.md](README.md) works
+> **Dated record, not instructions.** This is a log of what happened on a
+> specific day. Where it disagrees with [AGENT-GUIDE.md](../AGENT-GUIDE.md),
+> the guide is current. Node names here predate the alpha/beta convention; the
+> two subnet routers are 172.16.0.28 (alpha) and 172.16.0.23 (beta).
+
+Record of the AWS lab that proved the mechanism in [README.md](../README.md) works
 end to end. Everything here was actually run; measured numbers are from logs,
 and the gaps are called out as gaps rather than smoothed over.
 
@@ -25,8 +30,8 @@ and the gaps are called out as gaps rather than smoothed over.
 ```
 
 A is **not** a tailnet node. It reaches VPC B's subnets purely as a BGP/IPsec
-(here GRE) client — which is exactly the position Vodafone's datacentre router
-is in.
+(here GRE) client — which is exactly the position a production datacentre
+router is in.
 
 ## What the lab substituted, and why it does not matter
 
@@ -142,7 +147,7 @@ already applied; see the two defects below.
 Note it caches its last action in `have` rather than reading FRR back, which is
 the edge-trigger defect described under "Reconciling the two designs". It was
 good enough to measure a failover but should not be copied as-is — both
-[CLIENT-RUNBOOK.md](CLIENT-RUNBOOK.md) and the shipping agent now reconcile
+[AGENT-GUIDE.md](../AGENT-GUIDE.md) and the shipping agent now reconcile
 instead.
 
 ```bash
@@ -483,5 +488,5 @@ with a timed re-push every `RESYNC_EVERY` polls, which bounded the damage to
 
 The remaining gap in the shipping agent is the debounce for defect 2.
 
-See also [CLIENT-RUNBOOK.md](CLIENT-RUNBOOK.md) for the hand-over version, and
-[VODAFONE.md](VODAFONE.md) for how this maps onto the live opportunity.
+See [AGENT-GUIDE.md](AGENT-GUIDE.md) for the current install and configuration
+guide, and [TOPOLOGY.md](TOPOLOGY.md) for the lab diagram and value reference.

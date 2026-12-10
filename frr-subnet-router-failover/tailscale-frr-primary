@@ -39,13 +39,18 @@ CONF=${CONF:-/etc/default/tailscale-frr-primary}
 # shellcheck source=/dev/null
 [[ -r $CONF ]] && . "$CONF"
 
+# The three settings below have NO defaults on purpose. Every deployment
+# overrides them anyway, and a wrong-but-plausible default is worse than none:
+# it would silently advertise someone else's prefix. See the check after log().
+#
 # Prefixes this node advertises INTO the tailnet. Must match the node's
 # --advertise-routes exactly; PrimaryRoutes is compared against these.
-LOCAL_ROUTES=${LOCAL_ROUTES:-"10.10.0.0/16"}
+LOCAL_ROUTES=${LOCAL_ROUTES:-""}
 # Prefixes this node originates INTO site BGP while it is up.
-ADVERTISE=${ADVERTISE:-"100.64.0.0/10 10.20.0.0/16"}
+ADVERTISE=${ADVERTISE:-""}
 # BGP neighbor whose health gates our tailnet advertisement.
-CORE_PEER=${CORE_PEER:-"10.10.0.1"}
+# Only consulted when REVERSE_HEALTH=1.
+CORE_PEER=${CORE_PEER:-""}
 
 TS_IF=${TS_IF:-tailscale0}
 TAG_PRIMARY=${TAG_PRIMARY:-100}
@@ -65,6 +70,22 @@ VTYSH=${VTYSH:-vtysh}
 # becomes their return value. A log line on stdout silently turns into a bogus
 # role string. systemd captures both streams, so nothing is lost in the journal.
 log() { printf '%s\n' "$*" >&2; }
+
+# Refuse to start without the settings that have no defaults.
+#
+# An agent started with LOCAL_ROUTES or ADVERTISE empty would run forever doing
+# nothing: ts_role() would iterate an empty list and always report passive,
+# apply_frr() would write no routes, and the node would sit there looking
+# healthy while advertising nothing at all. That silent no-op is the exact
+# failure this design exists to avoid, so fail loudly at startup instead.
+missing=
+[[ -n $LOCAL_ROUTES ]] || missing="$missing LOCAL_ROUTES"
+[[ -n $ADVERTISE ]]    || missing="$missing ADVERTISE"
+(( REVERSE_HEALTH )) && [[ -z $CORE_PEER ]] && missing="$missing CORE_PEER"
+if [[ -n $missing ]]; then
+  log "refusing to start:$missing not set in $CONF"
+  exit 1
+fi
 
 # Runs a vtysh "show ... json" command and echoes parseable JSON.
 #
@@ -126,7 +147,7 @@ apply_frr() {
       # as part of its identity, so "no ip route <p> <if> tag <old>" matches
       # and deletes a route carrying any tag, including the one just added.
       # Adding first and cleaning up second therefore destroys the route on
-      # every apply; confirmed in the lab 8 Dec 2026, see LAB-VALIDATION.md.
+      # every apply; confirmed in the lab 8 Dec 2026, see history/LAB-VALIDATION.md.
       # $old is retained above only to keep this file aligned with the copies
       # deployed on the lab nodes.
       args+=(-c "no ip route $p $TS_IF")

@@ -1,0 +1,92 @@
+! frr.conf -- subnet router BETA (172.16.0.23, AS 65003)
+!
+! Taken from the running configuration of the validation lab. See TOPOLOGY.md
+! for the full picture and AGENT-GUIDE.md for what each piece does.
+!
+! This node pairs with ALPHA (172.16.0.28, AS 65002). The two configs differ in
+! exactly four places -- diff frr.conf.beta against frr.conf.alpha to see them:
+!   hostname, bgp router-id, the local ASN, the prepended ASN, and the
+!   neighbour address (the core's end of this node's tunnel).
+!
+! NOT IN THIS FILE, deliberately:
+!   ip route 100.64.0.0/10 tailscale0 tag <100|200>
+! That static is written at runtime by the tailscale-frr-primary agent and must
+! not be configured statically -- the tag is the whole signalling mechanism.
+!
+frr defaults traditional
+hostname subnet-router-beta
+!
+! ---------------------------------------------------------------------------
+! What this node is allowed to originate into site BGP.
+! ---------------------------------------------------------------------------
+ip prefix-list TS-ORIGINATE seq 5 permit 100.64.0.0/10
+!
+! ---------------------------------------------------------------------------
+! Tag -> community + metric.
+!
+! The agent writes the static with tag 100 (elected primary) or tag 200
+! (standby). This route-map is what turns that tag into something BGP carries.
+! Note the community uses the CORE's ASN (65000), not this router's.
+! ---------------------------------------------------------------------------
+route-map TS-ROLE permit 10
+ match ip address prefix-list TS-ORIGINATE
+ match tag 100
+ set community 65000:100
+ set metric 100
+exit
+!
+route-map TS-ROLE permit 20
+ match ip address prefix-list TS-ORIGINATE
+ match tag 200
+ set community 65000:200
+ set metric 200
+exit
+!
+route-map TS-ROLE deny 99
+exit
+!
+! ---------------------------------------------------------------------------
+! Outbound policy: prepend our own ASN three times on the standby path.
+!
+! This is a fallback, not the primary mechanism. The core decides on
+! local-preference derived from the community; the prepend only matters if the
+! community is stripped in transit. See AGENT-GUIDE.md section 7.
+! ---------------------------------------------------------------------------
+route-map TS-OUT permit 10
+ match community TS-PRIMARY
+exit
+!
+route-map TS-OUT permit 20
+ match community TS-PASSIVE
+ set as-path prepend 65003 65003 65003
+exit
+!
+route-map TS-OUT deny 99
+exit
+!
+! ---------------------------------------------------------------------------
+! eBGP to the core over gre1 (169.254.100.6 -> 169.254.100.5).
+!
+! The interface is called gre1 on this node too, but on the CORE the far end
+! of this tunnel is gre2. Interface names are per-box; do not assume they
+! match across the link.
+!
+! NOTE: 'no bgp ebgp-requires-policy' with no inbound filter is a LAB
+! shortcut -- see the equivalent note in frr.conf.alpha.
+! ---------------------------------------------------------------------------
+router bgp 65003
+ bgp router-id 172.16.0.23
+ no bgp ebgp-requires-policy
+ neighbor 169.254.100.5 remote-as 65000
+ neighbor 169.254.100.5 timers 3 9
+ !
+ address-family ipv4 unicast
+  redistribute static route-map TS-ROLE
+  neighbor 169.254.100.5 route-map TS-OUT out
+ exit-address-family
+exit
+!
+bgp community-list standard TS-PRIMARY seq 5 permit 65000:100
+bgp community-list standard TS-PASSIVE seq 5 permit 65000:200
+!
+end

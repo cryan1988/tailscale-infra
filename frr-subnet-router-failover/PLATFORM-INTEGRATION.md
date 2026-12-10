@@ -4,7 +4,7 @@ What to implement, and the constraints it has to satisfy. Deliberately
 **not** a script — how you run a control loop is a decision about your
 platform, and we do not know enough about yours to make it for you.
 
-The reference implementation in [CLIENT-RUNBOOK.md](CLIENT-RUNBOOK.md) is one
+The reference implementation in [AGENT-GUIDE.md](AGENT-GUIDE.md) is one
 way to satisfy this specification. It is ~40 lines of bash because that was the
 cheapest way to prove the behaviour, not because bash is the right answer for
 a production estate.
@@ -256,7 +256,7 @@ router's actual **blackhole duration** (the window with no route at all, between
 withdrawal and re-injection), and the abrupt-failure case
 (`systemctl stop tailscaled`, which forces Tailscale's own offline detection and
 will be slower than a clean shutdown). Procedure in
-[CLIENT-RUNBOOK.md](CLIENT-RUNBOOK.md).
+[AGENT-GUIDE.md](AGENT-GUIDE.md) �10.
 
 ## Why polling, given BIRD gets push
 
@@ -298,5 +298,5 @@ demonstrably does not always settle cleanly.
 
 The mechanism has been validated end to end — real upstream router, real HA
 pair, real election — but in a lab, on GRE rather than IPsec, measured on the
-control plane only. See [LAB-VALIDATION.md](LAB-VALIDATION.md) for exactly what
+control plane only. See [history/LAB-VALIDATION.md](history/LAB-VALIDATION.md) for exactly what
 was and was not exercised, including the parts still unproven.

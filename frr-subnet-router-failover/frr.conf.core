@@ -1,0 +1,102 @@
+! frr.conf -- DC core router (172.31.31.155, AS 65000)
+!
+! The "A" node in TOPOLOGY.md. Peers with both subnet routers over GRE and
+! decides which of them carries DC -> tailnet traffic, based on the community
+! each one tags its advertisement with.
+!
+! Removed from the running config as dead:
+!   ip prefix-list LAB-BGP-DENY seq 10 deny 0.0.0.0/0 le 32
+!   route-map PREFER-PRIMARY permit 10 / set local-preference 200
+! Both were defined and referenced by nothing. PREFER-PRIMARY is especially
+! worth deleting rather than keeping: its name describes what FROM-TS-RTR
+! actually does, so leaving it in place misleads the next reader.
+!
+frr defaults traditional
+hostname core
+!
+! ---------------------------------------------------------------------------
+! What we will send to the subnet routers: our own DC prefix, nothing else.
+! ---------------------------------------------------------------------------
+ip prefix-list OWN-ONLY seq 10 permit 172.31.16.0/20
+!
+! ---------------------------------------------------------------------------
+! What we will accept FROM the subnet routers.
+!
+! seq 1 is the important one: refuse anything inside our own address space,
+! however specific. A subnet router that leaks our prefixes back at us would
+! otherwise be believed.
+!
+! seq 5 permits the tailnet CGNAT range as an EXACT /10 -- no "le", so a
+! more-specific hijack such as 100.64.0.0/11 is rejected.
+! ---------------------------------------------------------------------------
+ip prefix-list FROM-TS seq 1 deny 172.31.0.0/16 le 32
+ip prefix-list FROM-TS seq 5 permit 100.64.0.0/10
+ip prefix-list FROM-TS seq 20 deny any
+!
+! ---------------------------------------------------------------------------
+! Community -> local-preference. This is where the election actually takes
+! effect on the DC side.
+!
+! clause 10: tagged primary   -> local-pref 200 -> best path
+! clause 20: tagged standby   -> local-pref 100 -> installed backup
+! clause 30: no known community -> local-pref 50
+!
+! Clause 30 is the graceful-degradation path. If communities are ever stripped
+! between the routers and here, BOTH paths land at 50, local-preference stops
+! being a tiebreak, and the AS-path prepend on the standby path decides
+! instead -- which still elects the right node. Without clause 30 the prefix
+! would be dropped entirely.
+! ---------------------------------------------------------------------------
+route-map FROM-TS-RTR permit 10
+ match community TS-PRIMARY
+ match ip address prefix-list FROM-TS
+ set local-preference 200
+exit
+!
+route-map FROM-TS-RTR permit 20
+ match community TS-PASSIVE
+ match ip address prefix-list FROM-TS
+ set local-preference 100
+exit
+!
+route-map FROM-TS-RTR permit 30
+ match ip address prefix-list FROM-TS
+ set local-preference 50
+exit
+!
+route-map FROM-TS-RTR deny 99
+exit
+!
+! ---------------------------------------------------------------------------
+! eBGP to both subnet routers.
+!
+!   gre1 -> 169.254.100.2  = ALPHA, AS 65002
+!   gre2 -> 169.254.100.6  = BETA,  AS 65003
+!
+! 'network 172.31.16.0/20' originates the DC subnet, which this box has on
+! ens5 as a connected route. Note that is the SUBNET, not the whole VPC --
+! which is why the lab can originate the /20 and not 172.31.0.0/16.
+! ---------------------------------------------------------------------------
+router bgp 65000
+ bgp router-id 172.31.31.155
+ no bgp ebgp-requires-policy
+ neighbor 169.254.100.2 remote-as 65002
+ neighbor 169.254.100.2 timers 3 9
+ neighbor 169.254.100.6 remote-as 65003
+ neighbor 169.254.100.6 timers 3 9
+ !
+ address-family ipv4 unicast
+  network 172.31.16.0/20
+  neighbor 169.254.100.2 soft-reconfiguration inbound
+  neighbor 169.254.100.2 prefix-list OWN-ONLY out
+  neighbor 169.254.100.2 route-map FROM-TS-RTR in
+  neighbor 169.254.100.6 soft-reconfiguration inbound
+  neighbor 169.254.100.6 prefix-list OWN-ONLY out
+  neighbor 169.254.100.6 route-map FROM-TS-RTR in
+ exit-address-family
+exit
+!
+bgp community-list standard TS-PRIMARY seq 5 permit 65000:100
+bgp community-list standard TS-PASSIVE seq 5 permit 65000:200
+!
+end
