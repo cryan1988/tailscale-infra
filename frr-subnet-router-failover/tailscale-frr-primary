@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+#
+# tailscale-frr-primary -- keep FRR's BGP advertisements in sync with
+# Tailscale's HA subnet router election, in both directions.
+#
+# This is the FRR equivalent of tailscaled's --bird-socket integration.
+# The BIRD feature (tailscale.com/feature/bird) enables a static protocol
+# while hasOverlap(Self.PrimaryRoutes, Hostinfo.RoutableIPs) is true and
+# disables it otherwise. FRR exposes no such control socket, so we poll the
+# same signal out of `tailscale status --json` and drive vtysh.
+#
+# Two differences from the BIRD integration, both deliberate:
+#
+#   1. Three states, not two. BIRD is advertise/withdraw; we advertise as
+#      PRIMARY (tag 100), advertise as PASSIVE (tag 200), or withdraw. The
+#      passive path stays in the core's BGP table as a pre-installed backup,
+#      so failover is a best-path recomputation rather than a route install.
+#      There is no window in which the prefix is absent everywhere.
+#
+#   2. Reverse health. If this node cannot carry site traffic (its BGP
+#      session to the core is down), it withdraws its --advertise-routes so
+#      the control plane elects the other node. Without this, the tailnet
+#      direction and the site direction can disagree about who is primary --
+#      which, with --snat-subnet-routes=false, means asymmetric paths.
+#
+# The loop is a RECONCILER, not an edge trigger. Every poll reads both the
+# desired role (from Tailscale) and the role FRR is actually advertising, and
+# acts only on a difference. This matters: an agent that remembers what it
+# last pushed gets permanently stuck if FRR restarts underneath it -- the
+# static vanishes, the cached variable still says "primary", and nothing ever
+# re-adds it. That is the same failure shape as the BIRD integration in
+# tailscale/tailscale#17462, where a missed push notification leaves the
+# protocol down until a daemon is restarted. Polling is only more robust than
+# pushing if it re-derives state rather than caching it.
+#
+set -uo pipefail
+
+CONF=${CONF:-/etc/default/tailscale-frr-primary}
+# shellcheck source=/dev/null
+[[ -r $CONF ]] && . "$CONF"
+
+# Prefixes this node advertises INTO the tailnet. Must match the node's
+# --advertise-routes exactly; PrimaryRoutes is compared against these.
+LOCAL_ROUTES=${LOCAL_ROUTES:-"10.10.0.0/16"}
+# Prefixes this node originates INTO site BGP while it is up.
+ADVERTISE=${ADVERTISE:-"100.64.0.0/10 10.20.0.0/16"}
+# BGP neighbor whose health gates our tailnet advertisement.
+CORE_PEER=${CORE_PEER:-"10.10.0.1"}
+
+TS_IF=${TS_IF:-tailscale0}
+TAG_PRIMARY=${TAG_PRIMARY:-100}
+TAG_PASSIVE=${TAG_PASSIVE:-200}
+
+INTERVAL=${INTERVAL:-2}          # seconds between polls
+PEER_DOWN_POLLS=${PEER_DOWN_POLLS:-3}  # consecutive bad polls before withdrawing from tailnet
+PEER_UP_POLLS=${PEER_UP_POLLS:-5}      # consecutive good polls before re-advertising
+# Set to 0 to disable the reverse (FRR-health -> Tailscale) half.
+REVERSE_HEALTH=${REVERSE_HEALTH:-1}
+
+TAILSCALE=${TAILSCALE:-tailscale}
+VTYSH=${VTYSH:-vtysh}
+
+# Logs go to stderr, NOT stdout. Several helpers below are called via command
+# substitution -- frr_role(), ts_role() -- and anything they print on stdout
+# becomes their return value. A log line on stdout silently turns into a bogus
+# role string. systemd captures both streams, so nothing is lost in the journal.
+log() { printf '%s\n' "$*" >&2; }
+
+# Runs a vtysh "show ... json" command and echoes parseable JSON.
+#
+# Returns non-zero, echoing nothing, if FRR could not be reached or the output
+# was not JSON. Callers must treat that as UNKNOWN, never as "empty" -- the
+# difference between "FRR has no static routes" and "FRR did not answer" is the
+# difference between reapplying and corrupting state.
+#
+# Containerised FRR prints a banner before the payload on every invocation:
+#   % Can't open configuration file /etc/frr/vtysh.conf ...
+#   Configuration file[/etc/frr/frr.conf] processing failure: 11
+# Whether that lands on stdout or stderr varies by build, so do not rely on
+# 2>/dev/null having removed it. `docker exec frr touch /etc/frr/vtysh.conf`
+# removes it at source; this is belt and braces for when nobody has.
+vtysh_json() {
+  local out
+  out=$($VTYSH -c "$1" 2>/dev/null) || return 1
+  out=${out#"${out%%\{*}"}
+  jq -e . >/dev/null 2>&1 <<<"$out" || return 1
+  printf '%s' "$out"
+}
+
+# --- role detection ---------------------------------------------------------
+
+# Echoes: primary | passive | down
+ts_role() {
+  local st
+  st=$($TAILSCALE status --json 2>/dev/null) || { echo down; return; }
+  [[ -n $st ]] || { echo down; return; }
+
+  local state
+  state=$(jq -r '.BackendState // "unknown"' <<<"$st")
+  [[ $state == Running ]] || { echo down; return; }
+
+  # Mirrors feature/bird's hasOverlap(self.PrimaryRoutes, RoutableIPs):
+  # control populates Self.PrimaryRoutes only on the elected node.
+  local primaries r
+  primaries=$(jq -r '.Self.PrimaryRoutes // [] | .[]' <<<"$st")
+  for r in $LOCAL_ROUTES; do
+    if grep -qxF -- "$r" <<<"$primaries"; then echo primary; return; fi
+  done
+  echo passive
+}
+
+# --- FRR side ---------------------------------------------------------------
+
+apply_frr() {
+  local role=$1 new old p out args=(-c 'configure terminal')
+  case $role in
+    primary) new=$TAG_PRIMARY; old=$TAG_PASSIVE ;;
+    passive) new=$TAG_PASSIVE; old=$TAG_PRIMARY ;;
+    down)    new=""; old="" ;;
+  esac
+
+  for p in $ADVERTISE; do
+    if [[ -n $new ]]; then
+      # Delete unconditionally, then add tagged -- in that order, in one vtysh
+      # call. FRR keys a static on prefix + nexthop and does NOT treat the tag
+      # as part of its identity, so "no ip route <p> <if> tag <old>" matches
+      # and deletes a route carrying any tag, including the one just added.
+      # Adding first and cleaning up second therefore destroys the route on
+      # every apply; confirmed in the lab 8 Dec 2026, see LAB-VALIDATION.md.
+      # $old is retained above only to keep this file aligned with the copies
+      # deployed on the lab nodes.
+      args+=(-c "no ip route $p $TS_IF")
+      args+=(-c "ip route $p $TS_IF tag $new")
+    else
+      args+=(-c "no ip route $p $TS_IF tag $TAG_PRIMARY")
+      args+=(-c "no ip route $p $TS_IF tag $TAG_PASSIVE")
+      args+=(-c "no ip route $p $TS_IF")
+    fi
+  done
+
+  # vtysh exits non-zero on the expected "Can't find" lines above, so judge
+  # the result by the resulting state rather than by exit status.
+  out=$($VTYSH "${args[@]}" 2>&1)
+  if grep -qviE 'can.t find|does not exist|^$' <<<"$out" && [[ -n ${out//[[:space:]]/} ]]; then
+    log "vtysh output applying role=$role: $out"
+  fi
+  verify_frr "$role" "$new"
+}
+
+# Confirms the statics actually landed, so a silent vtysh failure does not
+# leave us reporting a role we are not advertising.
+verify_frr() {
+  local role=$1 want=$2 p j tag
+  # Same banner/parse hazard as frr_role. Cannot read means cannot verify, so
+  # return success rather than reporting a failure we have no evidence for --
+  # the next reconcile will catch any real drift.
+  j=$(vtysh_json 'show ip route static json') || return 0
+  for p in $ADVERTISE; do
+    tag=$(jq -r --arg p "$p" '(.[$p] // [])[0].tag // "none"' <<<"$j" 2>/dev/null)
+    if [[ $role == down ]]; then
+      [[ $tag == none ]] || { log "verify: $p still present (tag $tag) after withdraw"; return 1; }
+    else
+      [[ $tag == "$want" ]] || { log "verify: $p has tag $tag, wanted $want"; return 1; }
+    fi
+  done
+  return 0
+}
+
+# The counterpart to ts_role(): the role FRR is ACTUALLY advertising right now,
+# derived from the tags on the statics rather than from anything we remember.
+#
+# Echoes: primary | passive | down | mixed
+#   mixed -> the ADVERTISE prefixes disagree (a partially applied transaction),
+#            which can never equal a desired role, so it always forces a reapply.
+# Echoes NOTHING if FRR could not be read. The caller must treat that as
+# "unknown" and do nothing -- assuming "down" here would spam add commands at
+# an FRR that is merely busy or restarting.
+frr_role() {
+  local j p tag seen="" r
+  # Unreadable or unparseable is UNKNOWN: echo nothing and let the caller hold
+  # position. A silent no-op loop here is the worst outcome, because the agent
+  # looks healthy while never advertising -- so say so loudly.
+  j=$(vtysh_json 'show ip route static json') || {
+    log "frr_role: could not read static routes from FRR"
+    return 0
+  }
+
+  for p in $ADVERTISE; do
+    tag=$(jq -r --arg p "$p" '(.[$p] // [])[0].tag // "none"' <<<"$j" 2>/dev/null) || return 0
+    case $tag in
+      "$TAG_PRIMARY") r=primary ;;
+      "$TAG_PASSIVE") r=passive ;;
+      none)           r=down ;;
+      *)              r=mixed ;;
+    esac
+    [[ -n $seen ]] || seen=$r
+    if [[ $seen != "$r" ]]; then echo mixed; return 0; fi
+  done
+  echo "${seen:-down}"
+}
+
+core_session_established() {
+  local j state
+  # This gates the reverse health check, so a parse failure here does not just
+  # mislead -- it withdraws this node's --advertise-routes from the tailnet.
+  # Before vtysh_json() existed, the containerised-FRR banner broke the parse
+  # on every poll, which would have de-advertised a perfectly healthy node.
+  #
+  # An FRR we cannot query is still a node that probably cannot carry site
+  # traffic, so this deliberately fails toward "not established" and lets the
+  # other member take over -- but it says so, and PEER_DOWN_POLLS debounces it.
+  j=$(vtysh_json 'show bgp ipv4 unicast summary json') || {
+    log "cannot read BGP summary from FRR; treating core session as down"
+    return 1
+  }
+  state=$(jq -r --arg p "$CORE_PEER" '.ipv4Unicast.peers[$p].state // "unknown"' <<<"$j")
+  [[ $state == Established ]]
+}
+
+# --- Tailscale side (reverse health) ----------------------------------------
+
+ts_set_routes() {
+  local routes=$1 csv out
+  csv=${routes// /,}
+  if ! out=$($TAILSCALE set --advertise-routes="$csv" 2>&1); then
+    log "tailscale set --advertise-routes=$csv failed: $out"
+    return 1
+  fi
+  return 0
+}
+
+# --- main loop --------------------------------------------------------------
+
+# No fail-safe withdraw at startup. newBird() disables its protocol on start
+# because it has no way to read BIRD's current state; we do, so the first
+# reconcile below settles it. Withdrawing unconditionally here would mean every
+# agent restart briefly pulled the prefix out of BGP on a healthy primary.
+last_role=unset
+
+advertising=1   # assume routes are advertised to the tailnet at start
+bad=0; good=0
+
+trap 'log "stopping; withdrawing from site BGP"; apply_frr down; exit 0' TERM INT
+
+while :; do
+  role=$(ts_role)
+  actual=$(frr_role)
+
+  # Reconcile: compare desired against what FRR is really advertising, never
+  # against what we pushed last time. An FRR restart, a hand-edit, or a half
+  # applied transaction all self-heal on the next poll.
+  if [[ -z $actual ]]; then
+    log "cannot read FRR static state; taking no action this poll"
+  elif [[ $actual != "$role" ]]; then
+    [[ $last_role != unset && $role == "$last_role" ]] &&
+      log "FRR drifted to '$actual' while role is '$role'; reapplying"
+    apply_frr "$role"
+  fi
+
+  # Role logging is independent of whether we had to touch FRR, so a steady
+  # state stays quiet in the journal but every election change is recorded.
+  if [[ $role != "$last_role" ]]; then
+    log "role: $last_role -> $role"
+    last_role=$role
+  fi
+
+  if (( REVERSE_HEALTH )); then
+    if core_session_established; then
+      bad=0; good=$((good + 1))
+      if (( ! advertising && good >= PEER_UP_POLLS )); then
+        if ts_set_routes "$LOCAL_ROUTES"; then
+          advertising=1
+          log "core session healthy; re-advertising $LOCAL_ROUTES to the tailnet"
+        fi
+      fi
+    else
+      good=0; bad=$((bad + 1))
+      if (( advertising && bad >= PEER_DOWN_POLLS )); then
+        if ts_set_routes ""; then
+          advertising=0
+          log "core session down ${bad}x; withdrew routes so control elects the peer"
+        fi
+      fi
+    fi
+  fi
+
+  sleep "$INTERVAL"
+done

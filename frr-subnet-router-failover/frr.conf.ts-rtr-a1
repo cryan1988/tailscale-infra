@@ -1,0 +1,118 @@
+! /etc/frr/frr.conf  --  ts-rtr-a1 (Site A, HA subnet router pair member 1)
+!
+! Pair member 2 (ts-rtr-a2) is IDENTICAL except for:
+!   hostname, "ip address" on lo, and "bgp router-id".
+! Both members deliberately share AS 64512; see README "Why one AS".
+!
+frr defaults traditional
+hostname ts-rtr-a1
+log syslog informational
+service integrated-vtysh-config
+!
+ip forwarding
+!
+interface lo
+ ip address 10.10.255.11/32
+exit
+!
+! ---------------------------------------------------------------------------
+! Static routes injected here by tailscale-frr-primary.service.
+! DO NOT configure them by hand -- the agent owns them:
+!
+!   primary: ip route 100.64.0.0/10 tailscale0 tag 100
+!            ip route 10.20.0.0/16  tailscale0 tag 100
+!   passive: same prefixes, tag 200
+!   down:    no routes at all (withdrawn)
+!
+! Re-issuing "ip route <p> tailscale0 tag <n>" with a different tag updates the
+! tag in place, so a primary<->passive transition is hitless: the prefix is
+! never withdrawn, only its path attributes change.
+! ---------------------------------------------------------------------------
+!
+! Prefixes we are allowed to originate into the site. Guards "redistribute
+! static" so an unrelated static route can never leak into BGP.
+ip prefix-list TS-ORIGINATE seq 5 permit 100.64.0.0/10
+ip prefix-list TS-ORIGINATE seq 10 permit 10.20.0.0/16
+!
+! Prefixes we accept from the site core: Site A internals only. Never accept
+! the tailnet range or the remote site back from the core.
+ip prefix-list SITE-A-IN seq 5 deny 100.64.0.0/10 le 32
+ip prefix-list SITE-A-IN seq 10 deny 10.20.0.0/16 le 32
+ip prefix-list SITE-A-IN seq 15 permit 10.10.0.0/16 le 32
+ip prefix-list SITE-A-IN seq 20 deny any
+!
+bgp community-list standard TS-PRIMARY seq 5 permit 64512:100
+bgp community-list standard TS-PASSIVE seq 5 permit 64512:200
+!
+! Stage 1: tag -> role. Applied when the agent's statics enter the BGP table.
+route-map TS-ROLE permit 10
+ description elected primary subnet router
+ match tag 100
+ match ip address prefix-list TS-ORIGINATE
+ set community 64512:100
+ set metric 100
+exit
+!
+route-map TS-ROLE permit 20
+ description healthy passive subnet router
+ match tag 200
+ match ip address prefix-list TS-ORIGINATE
+ set community 64512:200
+ set metric 200
+exit
+!
+route-map TS-ROLE deny 99
+exit
+!
+! Stage 2: role -> advertised path. The passive prepends so that a core which
+! ignores our communities still prefers the primary purely on AS-path length.
+route-map TS-OUT permit 10
+ match community TS-PRIMARY
+exit
+!
+route-map TS-OUT permit 20
+ match community TS-PASSIVE
+ set as-path prepend 64512 64512 64512
+exit
+!
+route-map TS-OUT deny 99
+exit
+!
+route-map SITE-IN permit 10
+ match ip address prefix-list SITE-A-IN
+exit
+!
+route-map SITE-IN deny 99
+exit
+!
+router bgp 64512
+ bgp router-id 10.10.255.11
+ bgp log-neighbor-changes
+ no bgp default ipv4-unicast
+ timers bgp 3 9
+ !
+ neighbor 10.10.0.1 remote-as 64500
+ neighbor 10.10.0.1 description site-a-core
+ neighbor 10.10.0.1 bfd
+ ! Graceful restart would hold our routes in the core's table through exactly
+ ! the failures we are trying to fail over on. Keep it off on this session.
+ neighbor 10.10.0.1 graceful-restart-disable
+ !
+ address-family ipv4 unicast
+  redistribute static route-map TS-ROLE
+  neighbor 10.10.0.1 activate
+  neighbor 10.10.0.1 send-community
+  neighbor 10.10.0.1 route-map SITE-IN in
+  neighbor 10.10.0.1 route-map TS-OUT out
+  neighbor 10.10.0.1 soft-reconfiguration inbound
+ exit-address-family
+exit
+!
+bfd
+ peer 10.10.0.1
+  receive-interval 300
+  transmit-interval 300
+  detect-multiplier 3
+ exit
+exit
+!

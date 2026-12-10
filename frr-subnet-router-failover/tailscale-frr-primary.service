@@ -1,0 +1,18 @@
+[Unit]
+Description=Sync FRR BGP advertisements with Tailscale subnet router election
+Documentation=file:///etc/frr/README-tailscale-bgp.md
+After=tailscaled.service frr.service
+Wants=tailscaled.service frr.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/tailscale-frr-primary
+ExecStart=/usr/local/sbin/tailscale-frr-primary
+Restart=always
+RestartSec=2
+# vtysh needs the frrvty group; tailscale set needs root (or an operator set
+# via `tailscale set --operator=`). Running as root is the simple path.
+User=root
+
+[Install]
+WantedBy=multi-user.target
